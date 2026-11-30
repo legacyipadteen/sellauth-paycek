@@ -14,7 +14,7 @@ Buyer            SellAuth                Worker                    Paycek
  │ checkout, picks        │                   │                        │
  │ "Crypto (Paycek)"      │                   │                        │
  ├───────────────────────►│ redirect to       │                        │
- │                        │  /pay?id&unique_id│                        │
+ │                        │ /pay?invoice&ref  │                        │
  │                        ├──────────────────►│ verify invoice via API │
  │                        │                   │ open payment           │
  │                        │                   ├───────────────────────►│
@@ -32,7 +32,7 @@ Buyer            SellAuth                Worker                    Paycek
 
 ## What it does
 
-- `GET /pay?id={id}&unique_id={unique_id}` — buyer lands here from the SellAuth
+- `GET /pay?invoice={id}&ref={unique_id}` — buyer lands here from the SellAuth
   custom payment method. The worker **re-fetches the invoice from the SellAuth
   API** (amounts and status are never trusted from the query string), opens a
   Paycek payment for the exact invoice price and redirects the buyer to
@@ -103,12 +103,20 @@ Secrets in the dashboard):
 2. Type: **Redirect to URL**, with redirect URL:
 
    ```
-   https://<your-worker>.workers.dev/pay?id={id}&unique_id={unique_id}
+   https://<your-worker-domain>/pay?invoice={id}&ref={unique_id}
    ```
 
-   (`{id}` and `{unique_id}` are substituted by SellAuth. Prefer a custom
+   (`{id}` and `{unique_id}` are substituted by SellAuth. The link carries
+   only the invoice ID and its public reference — no amounts. Prefer a custom
    domain for the worker if you have one.)
 3. Enable it. Done — paying invoices with this method now flow through Paycek.
+
+**Why the link can't be abused:** the worker never reads a price from the
+URL. It looks up the invoice by ID via the SellAuth API, verifies that the
+`ref` matches the invoice's `unique_id` (so nobody can pay into someone
+else's invoice by guessing IDs), and charges exactly the price the API
+returns. The callback is MAC-verified by Paycek and the charged amount is
+re-checked against the live invoice before anything is delivered.
 
 ## Cloudflare dashboard deep links
 

@@ -7,7 +7,9 @@ import { cents, htmlPage, json } from "./util.js";
  *
  * Flow:
  *  1. SellAuth custom payment method ("Redirect to URL") sends the buyer to
- *     GET /pay?id={id}&unique_id={unique_id}.
+ *     GET /pay?invoice={id}&ref={unique_id}. The link carries NO amounts —
+ *     price, currency and status are always fetched from the SellAuth API,
+ *     so tampering with the URL cannot change what the buyer is charged.
  *  2. The worker re-verifies the invoice against the SellAuth API (never
  *     trusting the query string for amounts), opens a Paycek payment for the
  *     exact invoice price and redirects the buyer to Paycek's hosted checkout
@@ -94,8 +96,11 @@ function parseRef(ref) {
 async function handlePay(url, request, env) {
   if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
 
-  const invoiceId = parseInt(url.searchParams.get("id") || "", 10);
-  const uniqueId = url.searchParams.get("unique_id") || "";
+  // Only the invoice ID and its public reference come from the link — anything
+  // else in the query string is ignored. The amount is taken solely from the
+  // SellAuth API below, so a tampered URL cannot undercharge the order.
+  const invoiceId = parseInt(url.searchParams.get("invoice") || "", 10);
+  const uniqueId = url.searchParams.get("ref") || "";
   if (!Number.isInteger(invoiceId) || invoiceId <= 0 || !uniqueId) {
     return htmlPage(400, "Invalid payment link", "This link is malformed. Please start a new checkout.");
   }

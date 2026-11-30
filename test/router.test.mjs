@@ -113,22 +113,26 @@ const REF = "sa-7-42-1499-abc123-0000000042";
 /* ── 1. Buyer flow: /pay creates a Paycek payment and redirects ───────────── */
 
 {
-  const res = await call(`/pay?id=42&unique_id=${encodeURIComponent(state.invoice.unique_id)}&price=0.01&currency=EUR`);
+  // Tampered price/currency in the URL must be ignored — the amount comes
+  // from the SellAuth API, never from the query string.
+  const res = await call(
+    `/pay?invoice=42&ref=${encodeURIComponent(state.invoice.unique_id)}&price=0.01&currency=EUR`
+  );
   assert.equal(res.status, 302);
   assert.equal(res.headers.get("location"), state.paycekPayment.payment_url);
   assert.equal(state.calls.paycekOpen.length, 1, "exactly one payment opened");
   const opened = state.calls.paycekOpen[0];
   assert.equal(opened.profile_code, env.PAYCEK_PROFILE_CODE);
-  assert.equal(opened.dst_amount, 14.99); // from the API-verified invoice, not the query string
+  assert.equal(opened.dst_amount, 14.99); // API price, not the tampered 0.01
   assert.equal(opened.payment_id, REF, "payment_id carries the stateless ref");
   assert.ok(opened.status_url_callback.endsWith(`/paycek/callback?ref=${encodeURIComponent(REF)}`));
-  console.log("✓ /pay verifies the invoice, opens one Paycek payment with the ref, redirects the buyer");
+  console.log("✓ /pay charges the API price; tampered price/currency in the URL are ignored");
 }
 
 /* ── 2. /pay re-entry opens a fresh payment (stateless) ───────────────────── */
 
 {
-  const res = await call(`/pay?id=42&unique_id=${encodeURIComponent(state.invoice.unique_id)}`);
+  const res = await call(`/pay?invoice=42&ref=${encodeURIComponent(state.invoice.unique_id)}`);
   assert.equal(res.status, 302);
   assert.equal(state.calls.paycekOpen.length, 2, "a fresh payment is opened");
   console.log("✓ /pay re-entry opens a fresh payment");
@@ -201,10 +205,21 @@ const REF = "sa-7-42-1499-abc123-0000000042";
 
 {
   state.invoice.currency = "USD";
-  const res = await call(`/pay?id=42&unique_id=${encodeURIComponent(state.invoice.unique_id)}`);
+  const res = await call(`/pay?invoice=42&ref=${encodeURIComponent(state.invoice.unique_id)}`);
   assert.equal(res.status, 409);
   state.invoice.currency = "EUR";
   console.log("✓ USD shop without USD_TO_EUR rate → clear error page (409)");
+}
+
+/* ── 9. Old-style / foreign invoice refs are rejected ─────────────────────── */
+
+{
+  // ref must match the invoice's unique_id fetched from the API — guessing
+  // someone else's invoice ID without their ref does nothing.
+  const res = await call(`/pay?invoice=42&ref=not-the-right-ref`);
+  assert.equal(res.status, 403);
+  assert.equal(state.calls.paycekOpen.length, 2, "no payment opened on ref mismatch");
+  console.log("✓ invoice ID without the matching unique ref → 403, no payment opened");
 }
 
 console.log("\nAll router tests passed.");
