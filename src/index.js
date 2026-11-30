@@ -1,306 +1,378 @@
-import { PaycekClient, verifyCallbackMac } from "./paycek.js";
-import { SellAuthClient } from "./sellauth.js";
-import { cents, htmlPage, json } from "./util.js";
+import { sha3_512 } from "@noble/hashes/sha3";
 
-/**
- * SellAuth ⇄ Paycek bridge on Cloudflare Workers (stateless — no KV needed).
+/* =====================================================================
+ * PayCek  <->  SellAuth bridge for Cloudflare Workers
  *
- * Flow:
- *  1. SellAuth custom payment method ("Redirect to URL") sends the buyer to
- *     GET /pay?invoice={id}&ref={unique_id}. The link carries NO amounts —
- *     price, currency and status are always fetched from the SellAuth API,
- *     so tampering with the URL cannot change what the buyer is charged.
- *  2. The worker re-verifies the invoice against the SellAuth API (never
- *     trusting the query string for amounts), opens a Paycek payment for the
- *     exact invoice price and redirects the buyer to Paycek's hosted checkout
- *     (payment_url). Everything the webhook needs later — shop, invoice,
- *     charged amount — is encoded into the callback URL as a "ref" and
- *     protected by Paycek's MAC, so no database is required.
- *  3. Paycek calls GET /paycek/callback?ref=<ref>&status=<status> on every
- *     status change. The worker verifies the request's SHA3-512 MAC
- *     (401 on failure — mandatory), re-checks the amount against the live
- *     SellAuth invoice, and on success processes the invoice
- *     (mark_as_paid=true), which delivers the items and emails the buyer.
- */
+ *   1. SellAuth "Redirect to URL" custom payment method sends the buyer to
+ *        GET /start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+ *      The amount/currency in that URL are buyer-editable and are NOT trusted:
+ *      the Worker reads the invoice from the SellAuth API by id.
+ *      PayCek profiles charge in EUR only, so an invoice in another currency
+ *      (USD, RUB, ...) is converted to EUR at a daily reference rate
+ *      (+ optional markup), rounded UP to the next cent.
+ *   2. Worker opens a PayCek payment (payment/open) and redirects the buyer.
+ *   3. PayCek calls GET /paycek/status/<invoiceId>?status=... on every status
+ *      change. The Worker verifies the ApiKeyAuth-* MAC headers (401 if
+ *      invalid -- PayCek's integration test requires exactly 401, otherwise
+ *      it cancels payments and blocks the profile), re-checks the payment
+ *      with payment/get, then tells SellAuth to process the invoice
+ *      (GET /invoices/{id}/process?mark_as_paid=true).
+ *   4. Cron (every 5 min) re-checks pending payments in case a callback is lost.
+ * ===================================================================== */
 
-const PROCESSIBLE = ["pending", "confirming", "out_of_stock", "out-of-stock"];
-
-const VERSION = "1.1.0";
-
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    try {
-      if (url.pathname === "/pay") return await handlePay(url, request, env);
-      if (url.pathname === "/paycek/callback") return await handleCallback(url, request, env);
-      if (url.pathname === "/healthz") return json({ ok: true, version: VERSION });
-      if (url.pathname === "/") return statusPage(env);
-      return new Response("Not found", { status: 404 });
-    } catch (err) {
-      console.error("unhandled error:", err);
-      return new Response("Internal error", { status: 500 });
-    }
-  },
+// ---- SellAuth invoice field mapping ---------------------------------
+// Verified against a real SellAuth invoice: id, status ("pending" | "completed"
+// | "cancelled"), price (string, e.g. "1.00"), currency, email, unique_id.
+const INVOICE = {
+  amount: (i) => i.price ?? i.total ?? i.amount ?? i.total_price,
+  currency: (i) => i.currency,
+  email: (i) => i.email ?? i.customer_email ?? i.customer?.email,
+  status: (i) => i.status,
+  doneStatuses: ["completed", "paid", "processed", "delivered"],
+  deadStatuses: ["cancelled", "canceled"], // SellAuth cancels stale pending invoices itself
 };
+// ---------------------------------------------------------------------
 
-/** Landing page: confirms the bridge is running and the config is complete. */
-function statusPage(env) {
-  const required = [
-    "SELLAUTH_API_KEY",
-    "SELLAUTH_SHOP_ID",
-    "SELLAUTH_CHECKOUT_URL_TEMPLATE",
-    "PAYCEK_API_KEY",
-    "PAYCEK_API_SECRET",
-    "PAYCEK_PROFILE_CODE",
-    "PUBLIC_BASE_URL",
-  ];
-  const missing = required.filter((k) => !env[k]);
-  const ok = missing.length === 0;
+// PayCek payment_status values (docs): created, waiting_transaction,
+// waiting_confirmations, underpaid, successful, expired, canceled.
+const ALIVE_STATUSES = ["created", "waiting_transaction", "waiting_confirmations", "underpaid"];
+const DEAD_STATUSES = ["expired", "canceled"];
 
-  return new Response(
-    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paycek × SellAuth</title><style>
-      body{font-family:system-ui,-apple-system,sans-serif;background:#0f1220;color:#e8eaf2;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
-      .card{max-width:420px;padding:32px;background:#171b2e;border:1px solid #2a3050;border-radius:12px;text-align:center}
-      h1{font-size:18px;margin:0 0 8px}p{color:#9aa3c0;font-size:14px;margin:4px 0}
-      .ok{color:#4ade80;font-weight:600}.bad{color:#f87171;font-weight:600}
-    </style></head><body><div class="card">
-      <h1>Paycek × SellAuth bridge</h1>
-      <p class="${ok ? "ok" : "bad"}">${ok ? "running" : "running (config incomplete)"}</p>
-      <p>v${VERSION}</p>
-      ${ok ? "" : `<p class="bad">missing: ${missing.join(", ")}</p>`}
-    </div></body></html>`,
-    {
-      status: 200,
-      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+// Shown on GET / so you can confirm which code is actually deployed.
+const BUILD = "2026-10-27.1";
+
+const DEFAULT_PAYCEK_BASE = "https://paycek.io/processing/api";
+const DEFAULT_SELLAUTH_BASE = "https://api.sellauth.com/v1";
+const trimSlash = (u) => u.replace(/\/+$/, "");
+const text = (body, status = 200) =>
+  new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+const validId = (s) => typeof s === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(s);
+const money = (n) => Number(n).toFixed(2);
+// Round UP to the next cent, ignoring float noise (904.1 must not become 904.11).
+const ceil2 = (x) => Math.ceil(Math.round(x * 100 * 1e4) / 1e4) / 100;
+
+/* ----------------------- Currency conversion (to EUR) ---------------------- */
+
+// Keyless daily reference rates; base EUR. Overridable with the FX_URL var.
+const FX_URL = "https://open.er-api.com/v6/latest/EUR";
+
+// EUR per 1 unit of `cur`. Cached 1h in KV; if the source is unreachable a
+// cached rate up to 24h old is used; otherwise null (payment is refused).
+async function eurRate(env, cur) {
+  if (cur === "EUR") return 1;
+  const key = `rate:${cur}`;
+  const cached = await env.STATE.get(key, "json");
+  if (cached && Date.now() - cached.ts < 60 * 60 * 1000) return cached.rate;
+  try {
+    const res = await fetch(env.FX_URL || FX_URL, { headers: { Accept: "application/json" } });
+    const j = await res.json();
+    const perEur = j?.rates?.[cur];
+    const rate = perEur ? 1 / Number(perEur) : NaN;
+    if (res.ok && j?.result === "success" && isFinite(rate) && rate > 0) {
+      await env.STATE.put(key, JSON.stringify({ rate, ts: Date.now() }), { expirationTtl: 60 * 60 * 24 });
+      return rate;
     }
+    console.log("FX rate unusable for", cur, res.status);
+  } catch (e) {
+    console.log("FX fetch failed", String(e));
+  }
+  return cached && Date.now() - cached.ts < 24 * 60 * 60 * 1000 ? cached.rate : null; // stale beats nothing
+}
+
+/* ------------------------------ PayCek ------------------------------ */
+
+const enc = new TextEncoder();
+
+// SHA3-512 over \0-delimited fields, secret included (not an HMAC).
+// Line-for-line port of #generateMacHash in the official `paycek` npm package.
+export function generateMac(env, nonce, endpoint, bodyBytes, method = "POST", contentType = "application/json") {
+  const Z = new Uint8Array([0]);
+  const parts = [
+    Z, enc.encode(env.PAYCEK_API_KEY),
+    Z, enc.encode(env.PAYCEK_API_SECRET),
+    Z, enc.encode(nonce),
+    Z, enc.encode(method),
+    Z, enc.encode(endpoint),
+    Z, enc.encode(contentType),
+    Z, bodyBytes,
+    Z,
+  ];
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { buf.set(p, off); off += p.length; }
+  return [...sha3_512(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let r = 0;
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return r === 0;
+}
+
+// Verifies the ApiKeyAuth-* headers on a PayCek callback (GET, empty body,
+// empty content type). PayCek's docs don't say whether the signed endpoint
+// includes the query string, so both forms are accepted; each one still has
+// to match a hash that includes your secret.
+export function verifyCallback(env, request) {
+  const nonce = request.headers.get("ApiKeyAuth-Nonce");
+  const mac = request.headers.get("ApiKeyAuth-MAC");
+  if (!nonce || !mac) return false;
+  const url = new URL(request.url);
+  const candidates = [url.pathname, url.pathname + url.search];
+  return candidates.some((ep) =>
+    timingSafeEqualStr(generateMac(env, nonce, ep, new Uint8Array(0), "GET", ""), mac.toLowerCase())
   );
 }
 
-function clients(env, shopId) {
-  return {
-    paycek: new PaycekClient(env.PAYCEK_API_KEY, env.PAYCEK_API_SECRET),
-    sellauth: new SellAuthClient(env.SELLAUTH_API_KEY, shopId ?? env.SELLAUTH_SHOP_ID),
-  };
-}
-
-function checkoutUrlFor(env, uniqueId) {
-  const tpl = env.SELLAUTH_CHECKOUT_URL_TEMPLATE;
-  if (!tpl) {
-    console.error("SELLAUTH_CHECKOUT_URL_TEMPLATE is not configured");
-    return null;
-  }
-  return tpl.replace("{unique_id}", encodeURIComponent(uniqueId));
-}
-
-/**
- * Amount to charge on Paycek, in the profile's settlement currency (EUR).
- * Uses the invoice's own price when the currencies match; otherwise converts
- * price_usd with the configured fixed USD→EUR rate.
- */
-function computeDstAmount(env, invoice) {
-  const settlement = (env.PAYCEK_SETTLEMENT_CURRENCY || "EUR").toUpperCase();
-  const rate = parseFloat(env.USD_TO_EUR || "");
-  if ((invoice.currency || "").toUpperCase() === settlement && cents(invoice.price) !== null) {
-    return invoice.price;
-  }
-  if (Number.isFinite(rate) && rate > 0 && cents(invoice.price_usd) !== null) {
-    const converted = (parseFloat(invoice.price_usd) * rate * 100) / 100;
-    return (Math.round(converted * 100) / 100).toFixed(2);
-  }
-  return null;
-}
-
-function confirmMinutes(env) {
-  const n = parseInt(env.PAYCEK_CONFIRM_MINUTES || "", 10);
-  if (!Number.isFinite(n)) return 15;
-  return Math.min(15, Math.max(2, n));
-}
-
-/** ref = sa-{shopId}-{invoiceId}-{amountCents}-{uniqueId} (uniqueId may contain dashes) */
-function buildRef(env, invoiceId, amountCents, uniqueId) {
-  return `sa-${env.SELLAUTH_SHOP_ID}-${invoiceId}-${amountCents}-${uniqueId}`;
-}
-
-function parseRef(ref) {
-  const m = /^sa-(\d+)-(\d+)-(\d+)-(.+)$/.exec(ref);
-  if (!m) return null;
-  return { shopId: m[1], invoiceId: parseInt(m[2], 10), amountCents: parseInt(m[3], 10), uniqueId: m[4] };
-}
-
-/* ── Step 2: buyer arrives from SellAuth, create the Paycek payment ────────── */
-
-async function handlePay(url, request, env) {
-  if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
-
-  // Only the invoice ID and its public reference come from the link — anything
-  // else in the query string is ignored. The amount is taken solely from the
-  // SellAuth API below, so a tampered URL cannot undercharge the order.
-  const invoiceId = parseInt(url.searchParams.get("invoice") || "", 10);
-  const uniqueId = url.searchParams.get("ref") || "";
-  if (!Number.isInteger(invoiceId) || invoiceId <= 0 || !uniqueId) {
-    return htmlPage(400, "Invalid payment link", "This link is malformed. Please start a new checkout.");
-  }
-
-  const { paycek, sellauth } = clients(env);
-  const checkoutUrl = checkoutUrlFor(env, uniqueId);
-  if (!checkoutUrl) {
-    return htmlPage(
-      500,
-      "Payment unavailable",
-      "This payment method is not fully configured yet. Please contact the shop or pick another payment method."
-    );
-  }
-
-  // Re-fetch the invoice from SellAuth: the query string is only a hint —
-  // amounts, status and the unique_id match are verified server-side.
-  let invoice;
-  try {
-    invoice = await sellauth.getInvoice(invoiceId);
-  } catch (err) {
-    console.error("sellauth getInvoice failed:", err);
-    return htmlPage(
-      502,
-      "Order lookup failed",
-      "We could not verify this order with the shop. Please go back and try again.",
-      checkoutUrl
-    );
-  }
-  if (invoice.unique_id !== uniqueId) {
-    return htmlPage(403, "Payment link mismatch", "This link does not match the order.", checkoutUrl);
-  }
-  if (invoice.status === "completed") {
-    return Response.redirect(checkoutUrl, 302);
-  }
-  if (!["pending", "confirming"].includes(invoice.status)) {
-    return htmlPage(
-      409,
-      "Order no longer payable",
-      `This order can no longer be paid (status: ${invoice.status}).`,
-      checkoutUrl
-    );
-  }
-
-  const dstAmount = computeDstAmount(env, invoice);
-  if (dstAmount === null) {
-    console.error(
-      `cannot price invoice ${invoiceId}: currency ${invoice.currency}, price_usd ${invoice.price_usd}, USD_TO_EUR=${env.USD_TO_EUR ?? "unset"}`
-    );
-    return htmlPage(
-      409,
-      "Currency not supported",
-      "This order's currency is not supported by the crypto payment profile. Please contact the shop or choose another payment method.",
-      checkoutUrl
-    );
-  }
-
-  const ref = buildRef(env, invoiceId, cents(dstAmount), uniqueId);
-  const callbackUrl = `${(env.PUBLIC_BASE_URL || "").replace(/\/+$/, "")}/paycek/callback?ref=${encodeURIComponent(ref)}`;
-
-  let data;
-  try {
-    data = await paycek.openPayment({
-      profile_code: env.PAYCEK_PROFILE_CODE,
-      dst_amount: Number(dstAmount),
-      payment_id: ref,
-      email: invoice.email || undefined,
-      description: `SellAuth invoice #${invoiceId}`,
-      success_url: checkoutUrl,
-      fail_url: checkoutUrl,
-      status_url_callback: callbackUrl,
-      success_url_callback: callbackUrl,
-      fail_url_callback: callbackUrl,
-      confirm_by_time_delta: confirmMinutes(env),
-    });
-  } catch (err) {
-    console.error("paycek payment/open failed:", err);
-    return htmlPage(
-      502,
-      "Could not start the crypto payment",
-      "The payment provider did not accept the request. Please try again in a moment.",
-      checkoutUrl
-    );
-  }
-
-  const paymentUrl = data.payment_url ?? data.payment?.payment_url;
-  if (!paymentUrl) {
-    console.error("paycek payment/open response missing payment_url:", JSON.stringify(data));
-    return htmlPage(502, "Could not start the crypto payment", "Unexpected provider response.", checkoutUrl);
-  }
-
-  return Response.redirect(paymentUrl, 302);
-}
-
-/* ── Step 3: Paycek status callbacks ───────────────────────────────────────── */
-
-async function handleCallback(url, request, env) {
-  // Mandatory: 401 for anything not correctly signed by Paycek, or Paycek's
-  // automated integration test cancels ongoing payments and blocks the profile.
-  const authorized = verifyCallbackMac({
-    url: request.url,
-    nonce: request.headers.get("apikeyauth-nonce"),
-    mac: request.headers.get("apikeyauth-mac"),
-    apiKey: env.PAYCEK_API_KEY,
-    apiSecret: env.PAYCEK_API_SECRET,
-    method: request.method,
-    contentType: request.headers.get("content-type") || "",
+async function paycekCall(env, endpoint, body) {
+  const base = new URL(trimSlash(env.PAYCEK_BASE_URL || DEFAULT_PAYCEK_BASE));
+  const path = `${trimSlash(base.pathname)}/${endpoint}`; // this exact path is what gets signed
+  const bodyStr = JSON.stringify(body);
+  const nonce = Date.now().toString();
+  const mac = generateMac(env, nonce, path, enc.encode(bodyStr));
+  const res = await fetch(base.origin + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "ApiKeyAuth-Key": env.PAYCEK_API_KEY,
+      "ApiKeyAuth-Nonce": nonce,
+      "ApiKeyAuth-MAC": mac,
+    },
+    body: bodyStr,
   });
-  if (!authorized) {
-    return json({ error: "unauthorized" }, 401);
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json || json.status !== "ok") {
+    console.log("paycek error", endpoint, res.status, JSON.stringify(json));
+    const err = new Error(`PayCek ${endpoint} failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
-
-  const status = url.searchParams.get("status") || "";
-  const parsed = parseRef(url.searchParams.get("ref") || "");
-  if (!parsed) return json({ ok: true, ignored: "unrecognized ref" });
-
-  if (status !== "successful") {
-    // created/pending/sent/confirmed/underpaid are progress updates;
-    // failed/expired/canceled leave the SellAuth invoice untouched — the buyer
-    // can simply pay again from the checkout page.
-    return json({ ok: true, status });
-  }
-
-  const { sellauth } = clients(env, parsed.shopId);
-
-  let invoice;
-  try {
-    invoice = await sellauth.getInvoice(parsed.invoiceId);
-  } catch (err) {
-    console.error("sellauth getInvoice failed:", err);
-    return json({ error: "sellauth lookup failed" }, 500); // 500 → Paycek retries
-  }
-  if (invoice.unique_id !== parsed.uniqueId) {
-    console.error(`ref/invoice mismatch for invoice ${parsed.invoiceId}`);
-    return json({ ok: false, error: "ref mismatch" });
-  }
-  if (invoice.status === "completed") {
-    return json({ ok: true, already: "completed" });
-  }
-  if (!PROCESSIBLE.includes(invoice.status)) {
-    return json({ ok: true, ignored: `invoice status ${invoice.status}` });
-  }
-
-  // The charged amount lives in the MAC-protected ref; re-derive it from the
-  // live invoice as a final consistency check before delivering items.
-  const current = computeDstAmount(env, invoice);
-  if (current === null || Math.abs(cents(current) - parsed.amountCents) > 1) {
-    console.error(
-      `amount mismatch for invoice ${parsed.invoiceId}: charged ${parsed.amountCents}c, invoice now prices at ${current}c — NOT processed`
-    );
-    return json({ ok: false, error: "amount mismatch" });
-  }
-
-  try {
-    await sellauth.processInvoice(parsed.invoiceId, true);
-  } catch (err) {
-    // A concurrent callback may have processed it first — double-check before
-    // asking Paycek to retry.
-    const fresh = await sellauth.getInvoice(parsed.invoiceId).catch(() => null);
-    if (fresh?.status === "completed") {
-      return json({ ok: true, already: "completed" });
-    }
-    console.error("sellauth processInvoice failed:", err);
-    return json({ error: "process failed" }, 500);
-  }
-
-  return json({ ok: true, processed: true });
+  return json.data;
 }
+
+/* ------------------------- Configuration self-check ------------------------ */
+
+const REQUIRED = ["PAYCEK_API_KEY", "PAYCEK_API_SECRET", "PAYCEK_PROFILE_CODE", "SELLAUTH_API_KEY", "SELLAUTH_SHOP_ID"];
+// Names only, never values. Template placeholders ("your-...") count as missing.
+export function missingConfig(env) {
+  const m = REQUIRED.filter((k) => !env[k] || /^your-/i.test(String(env[k]).trim()));
+  if (!env.STATE) m.push("STATE (KV binding)");
+  return m;
+}
+const shopUrlIsPlaceholder = (env) => !env.SELLAUTH_SHOP_URL || /YOURSHOP/i.test(env.SELLAUTH_SHOP_URL);
+
+/* ----------------------------- SellAuth ----------------------------- */
+
+async function sellauth(env, method, path) {
+  const res = await fetch(`${trimSlash(env.SELLAUTH_BASE_URL || DEFAULT_SELLAUTH_BASE)}/shops/${env.SELLAUTH_SHOP_ID}${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${env.SELLAUTH_API_KEY}`, Accept: "application/json" },
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not json */ }
+  if (!res.ok) {
+    console.log("sellauth error", method, path, res.status, text.slice(0, 500));
+    throw new Error(`SellAuth ${method} ${path} failed (${res.status})`);
+  }
+  return json;
+}
+
+const getInvoice = async (env, id) => {
+  const j = await sellauth(env, "GET", `/invoices/${encodeURIComponent(id)}`);
+  return j?.data ?? j;
+};
+const processInvoice = (env, id) =>
+  sellauth(env, "GET", `/invoices/${encodeURIComponent(id)}/process?mark_as_paid=true`);
+
+/* ------------------------------ Routes ------------------------------ */
+
+// GET /start?invoice=&ref=...  ->  302 to PayCek checkout
+async function handleStart(env, request) {
+  const q = new URL(request.url).searchParams;
+  const invoiceId = q.get("invoice");
+  const ref = q.get("ref");
+  if (!validId(invoiceId)) return text("Bad invoice id", 400);
+  const origin = new URL(request.url).origin;
+
+  // Where the buyer lands afterwards: their SellAuth checkout page.
+  const back = validId(ref) && env.SELLAUTH_SHOP_URL
+    ? `${env.SELLAUTH_SHOP_URL.replace(/\/$/, "")}/checkout/${ref}`
+    : `${origin}/done/${invoiceId}`;
+
+  // Existing payment for this invoice? Refresh its status first (delivers a
+  // missed "successful" and detects expired payments) instead of blindly
+  // redirecting the buyer to a checkout page that may already be dead.
+  const existing = await env.STATE.get(`inv:${invoiceId}`, "json");
+  if (existing?.delivered) return Response.redirect(back, 302);
+  if (existing?.payment_code) {
+    try {
+      await settle(env, invoiceId);
+    } catch (e) {
+      console.log("reuse check failed", invoiceId, String(e));
+    }
+    const rec = await env.STATE.get(`inv:${invoiceId}`, "json");
+    if (rec?.delivered) return Response.redirect(back, 302);
+    if (rec?.payment_url && ALIVE_STATUSES.includes(rec.status)) return Response.redirect(rec.payment_url, 302);
+    // expired/canceled (or unknown state): fall through and open a new payment
+  }
+
+  // Amount and currency come from SellAuth, never from the URL.
+  const invoice = await getInvoice(env, invoiceId);
+  const amountRaw = INVOICE.amount(invoice);
+  const currency = String(INVOICE.currency(invoice) ?? "").toUpperCase();
+  if (amountRaw == null || isNaN(Number(amountRaw)) || !currency) {
+    console.log("Could not read amount/currency from invoice. Keys:", Object.keys(invoice || {}).join(","));
+    return text("Invoice could not be read.", 502);
+  }
+  const st = String(INVOICE.status(invoice) ?? "").toLowerCase();
+  if (INVOICE.doneStatuses.includes(st) || INVOICE.deadStatuses.includes(st)) {
+    console.log("invoice not payable, status:", st, invoiceId);
+    return Response.redirect(back, 302); // SellAuth's checkout page shows the real state
+  }
+
+  // PayCek profiles charge in EUR only (docs: profile_currency = EUR), so the
+  // buyer is charged in EUR; other invoice currencies are converted.
+  let amount = money(amountRaw);
+  let rate = 1;
+  if (currency !== "EUR") {
+    rate = await eurRate(env, currency);
+    if (!rate) return text("Exchange rate unavailable, please try again later.", 502);
+    const markup = 1 + Number(env.PAYCEK_MARKUP_PCT || 0) / 100;
+    amount = money(ceil2(Number(amountRaw) * rate * markup));
+    console.log("convert", invoiceId, `${money(amountRaw)} ${currency}`, "x", rate, "->", `${amount} EUR`);
+  }
+
+  const body = {
+    profile_code: env.PAYCEK_PROFILE_CODE,
+    dst_amount: amount,
+    payment_id: String(invoiceId),
+    description: `Order ${validId(ref) ? ref : invoiceId}`.slice(0, 100),
+    status_url_callback: `${origin}/paycek/status/${invoiceId}`,
+    success_url: back,
+    fail_url: back,
+    back_url: back,
+    language: "en",
+  };
+  const email = INVOICE.email(invoice) ?? q.get("email");
+  if (email) body.email = email;
+  if (env.PAYCEK_LOCATION_ID) body.location_id = env.PAYCEK_LOCATION_ID;
+
+  const data = await paycekCall(env, "payment/open", body);
+  if (!data.payment_code || !data.payment_url) {
+    console.log("Unexpected PayCek response", JSON.stringify(data).slice(0, 500));
+    return text("Could not start payment.", 502);
+  }
+  await env.STATE.put(
+    `inv:${invoiceId}`,
+    JSON.stringify({
+      payment_code: data.payment_code,
+      payment_url: data.payment_url,
+      amount,
+      currency: "EUR",
+      orig: `${money(amountRaw)} ${currency}`,
+      rate,
+      status: data.payment_status,
+      delivered: false,
+      created: Date.now(),
+    }),
+    { expirationTtl: 60 * 60 * 24 * 30 }
+  );
+  await env.STATE.put(`pending:${invoiceId}`, "1", { expirationTtl: 60 * 60 * 6 });
+  return Response.redirect(data.payment_url, 302);
+}
+
+// Re-checks the payment with PayCek (authenticated with YOUR keys) and delivers
+// via SellAuth. Idempotent; SellAuth's own status is the source of truth for
+// "already delivered", so KV lag cannot cause a double process.
+async function settle(env, invoiceId) {
+  const rec = await env.STATE.get(`inv:${invoiceId}`, "json");
+  if (!rec?.payment_code) return { ok: false, reason: "unknown invoice" };
+  if (rec.delivered) return { ok: true, reason: "already delivered" };
+
+  const p = await paycekCall(env, "payment/get", { payment_code: rec.payment_code });
+  rec.status = p.payment_status;
+  const ttl = { expirationTtl: 60 * 60 * 24 * 30 };
+
+  if (p.payment_status === "successful") {
+    // The lesson from the Platega bridge: processors may report fee-inclusive
+    // or slightly adjusted amounts. Refuse only when LESS than expected was
+    // paid; an overpayment must never block delivery.
+    const paid = Number(p.dst_amount);
+    if (String(p.payment_id) !== String(invoiceId) || !isFinite(paid) || paid + 1e-9 < Number(rec.amount)) {
+      console.log("MISMATCH", invoiceId, "expected", rec.amount, "PayCek says", JSON.stringify({ payment_id: p.payment_id, dst_amount: p.dst_amount }));
+      await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), ttl);
+      return { ok: false, reason: "mismatch" };
+    }
+    const inv = await getInvoice(env, invoiceId);
+    const st = String(INVOICE.status(inv) ?? "").toLowerCase();
+    if (INVOICE.doneStatuses.includes(st)) {
+      console.log("invoice already completed in SellAuth:", invoiceId);
+    } else {
+      await processInvoice(env, invoiceId); // throws on failure -> not marked delivered, retried
+      console.log("SellAuth invoice processed", invoiceId);
+    }
+    rec.delivered = true;
+    await env.STATE.delete(`pending:${invoiceId}`);
+  } else if (DEAD_STATUSES.includes(p.payment_status)) {
+    await env.STATE.delete(`pending:${invoiceId}`);
+  }
+  await env.STATE.put(`inv:${invoiceId}`, JSON.stringify(rec), ttl);
+  return { ok: true, reason: p.payment_status };
+}
+
+// GET /paycek/status/<invoiceId>?status=...
+async function handleCallback(env, request, invoiceId) {
+  // Auth first, always. PayCek's integration test sends an invalid header and
+  // expects exactly 401, otherwise it cancels payments and blocks the profile.
+  if (!verifyCallback(env, request)) return text("Unauthorized", 401);
+  if (!validId(invoiceId)) return text("OK", 200);
+  try {
+    const r = await settle(env, invoiceId);
+    console.log("callback", invoiceId, new URL(request.url).searchParams.get("status"), JSON.stringify(r));
+  } catch (e) {
+    console.log("settle failed", invoiceId, String(e));
+    return text("Error", 500); // authorized but failed: cron will retry
+  }
+  return text("OK", 200);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const [, a, b, id] = url.pathname.split("/");
+
+    if (request.method === "GET" && !a) {
+      const missing = missingConfig(env);
+      if (missing.length) return text(`PayCek x SellAuth bridge: setup incomplete.\nMissing: ${missing.join(", ")}\nAdd them in Cloudflare > Worker > Settings > Variables and Secrets (type: Secret).`, 503);
+      if (shopUrlIsPlaceholder(env)) return text("PayCek x SellAuth bridge: running, but SELLAUTH_SHOP_URL is not set (edit wrangler.toml).");
+      return text(`PayCek x SellAuth bridge is running. build ${BUILD}`);
+    }
+    if (request.method === "GET" && a === "start") {
+      if (missingConfig(env).length) { console.log("Not configured. Missing:", missingConfig(env).join(", ")); return text("Service is not configured yet.", 503); }
+      try { return await handleStart(env, request); }
+      catch (e) { console.log("start failed", String(e)); return text("Could not start payment.", 502); }
+    }
+    if (request.method === "GET" && a === "paycek" && b === "status") {
+      return handleCallback(env, request, id);
+    }
+    if (request.method === "GET" && (a === "done" || a === "failed")) {
+      // Display only. Never trust these pages to mark anything paid.
+      return text(a === "done"
+        ? "Thanks! Your payment is being confirmed. Your order is delivered automatically once the transaction is confirmed."
+        : "The payment was not completed. You can go back to the shop and try again.");
+    }
+    return text("Not found", 404);
+  },
+
+  // Safety net for missed callbacks.
+  async scheduled(_event, env, ctx) {
+    if (missingConfig(env).length) return;
+    const list = await env.STATE.list({ prefix: "pending:", limit: 50 });
+    for (const k of list.keys) {
+      ctx.waitUntil(settle(env, k.name.slice("pending:".length)).catch((e) => console.log("cron settle failed", k.name, String(e))));
+    }
+  },
+};

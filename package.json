@@ -1,19 +1,46 @@
 {
-  "name": "sellauth-paycek-worker",
+  "name": "paycek-sellauth",
   "version": "1.0.0",
-  "description": "Cloudflare Worker bridging SellAuth custom payment methods to the Paycek crypto processor",
   "private": true,
   "type": "module",
   "main": "src/index.js",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "test": "node test/mac.test.mjs && node test/router.test.mjs"
+    "test": "node test/mac.test.mjs"
   },
   "dependencies": {
-    "@noble/hashes": "^2.4.0"
+    "@noble/hashes": "^1.8.0"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "PAYCEK_API_KEY": {
+        "description": "PayCek API key. In paycek.io open **Account** settings."
+      },
+      "PAYCEK_API_SECRET": {
+        "description": "PayCek API secret, from the same **Account** settings page. Never share it."
+      },
+      "PAYCEK_PROFILE_CODE": {
+        "description": "PayCek profile id, under **Profile** settings. Use a **test profile** first."
+      },
+      "SELLAUTH_API_KEY": {
+        "description": "SellAuth API key from [Account > Developers](https://dash.sellauth.com/api). Scope it to your shop."
+      },
+      "SELLAUTH_SHOP_ID": {
+        "description": "Your numeric SellAuth shop ID (the number in API URLs like `/shops/1/`)."
+      },
+      "SELLAUTH_SHOP_URL": {
+        "description": "Your storefront URL, e.g. `https://yourshop.mysellauth.com`. Buyers are returned to `<url>/checkout/<ref>`."
+      },
+      "PAYCEK_BASE_URL": {
+        "description": "PayCek API base. Leave the default `https://paycek.io/processing/api`."
+      },
+      "SELLAUTH_BASE_URL": {
+        "description": "SellAuth API base. Leave the default `https://api.sellauth.com/v1`."
+      }
+    }
   }
 }

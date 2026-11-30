@@ -1,31 +1,24 @@
-name = "sellauth-paycek"
+name = "paycek-sellauth"
 main = "src/index.js"
-compatibility_date = "2025-09-01"
+compatibility_date = "2026-10-01"
 
-# ── Non-secret configuration (edit these) ────────────────────────────────────
+# Created automatically by the Deploy to Cloudflare button.
+[[kv_namespaces]]
+binding = "STATE"
+
+# Safety net: re-checks payments whose callback never arrived.
+[triggers]
+crons = ["*/5 * * * *"]
+
 [vars]
-# Your SellAuth shop ID (dashboard URL: dash.sellauth.com/invoices/<id>?shopId=X)
-SELLAUTH_SHOP_ID = "123"
+PAYCEK_BASE_URL = "https://paycek.io/processing/api"
+SELLAUTH_BASE_URL = "https://api.sellauth.com/v1"
+SELLAUTH_SHOP_URL = "https://eclipsefortnite.com/"   # buyers are sent back to <this>/checkout/<ref>
+PAYCEK_MARKUP_PCT = "0"       # optional safety margin on EUR-converted amounts, e.g. "2" adds 2%
+# PAYCEK_LOCATION_ID = "Shop 1"  # only if your PayCek profile has multiple locations
+# Note: PayCek profiles charge in EUR only (their API allows no other profile
+# currency), so invoices in USD/RUB/... are converted to EUR automatically.
 
-# Where the buyer is sent back after paying — your SellAuth shop's public
-# checkout URL with the {unique_id} placeholder. Custom domain example:
-SELLAUTH_CHECKOUT_URL_TEMPLATE = "https://your-shop-domain.com/checkout/{unique_id}"
-
-# The Paycek profile the payments are opened under (settlement currency: EUR)
-PAYCEK_PROFILE_CODE = "your-profile-code"
-
-# Public HTTPS URL of this worker (used to build Paycek callback URLs)
-PUBLIC_BASE_URL = "https://sellauth-paycek.your-subdomain.workers.dev"
-
-# Minutes the buyer has to broadcast the transaction (Paycek allows 2–15)
-# PAYCEK_CONFIRM_MINUTES = "15"
-
-# Paycek profiles settle in EUR. If your shop currency is NOT EUR, set a fixed
-# USD→EUR rate and the worker will charge price_usd × rate instead.
-# USD_TO_EUR = "0.92"
-
-# ── Secrets (entered in the deploy flow from .dev.vars.example, or via ────────
-# `wrangler secret put …`) — never commit real values:
-# SELLAUTH_API_KEY   – SellAuth: dash.sellauth.com → Account → Developers
-# PAYCEK_API_KEY     – Paycek: account settings
-# PAYCEK_API_SECRET  – Paycek: account settings
+# ── Secrets (set in the dashboard or with `wrangler secret put`) ─────────────
+# PAYCEK_API_KEY, PAYCEK_API_SECRET, PAYCEK_PROFILE_CODE,
+# SELLAUTH_API_KEY, SELLAUTH_SHOP_ID

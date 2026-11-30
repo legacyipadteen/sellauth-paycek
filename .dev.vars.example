@@ -1,4 +1,6 @@
-# Copy to .dev.vars for local development with `wrangler dev`
-SELLAUTH_API_KEY=your-sellauth-api-key
+# Copy to .dev.vars for local dev. In the dashboard add these as type: Secret.
 PAYCEK_API_KEY=your-paycek-api-key
 PAYCEK_API_SECRET=your-paycek-api-secret
+PAYCEK_PROFILE_CODE=your-paycek-profile-code
+SELLAUTH_API_KEY=your-sellauth-api-key
+SELLAUTH_SHOP_ID=your-numeric-shop-id
