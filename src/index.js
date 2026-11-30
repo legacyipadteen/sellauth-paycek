@@ -25,13 +25,16 @@ import { cents, htmlPage, json } from "./util.js";
 
 const PROCESSIBLE = ["pending", "confirming", "out_of_stock", "out-of-stock"];
 
+const VERSION = "1.1.0";
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/pay") return await handlePay(url, request, env);
       if (url.pathname === "/paycek/callback") return await handleCallback(url, request, env);
-      if (url.pathname === "/healthz") return json({ ok: true });
+      if (url.pathname === "/healthz") return json({ ok: true, version: VERSION });
+      if (url.pathname === "/") return statusPage(env);
       return new Response("Not found", { status: 404 });
     } catch (err) {
       console.error("unhandled error:", err);
@@ -39,6 +42,39 @@ export default {
     }
   },
 };
+
+/** Landing page: confirms the bridge is running and the config is complete. */
+function statusPage(env) {
+  const required = [
+    "SELLAUTH_API_KEY",
+    "SELLAUTH_SHOP_ID",
+    "SELLAUTH_CHECKOUT_URL_TEMPLATE",
+    "PAYCEK_API_KEY",
+    "PAYCEK_API_SECRET",
+    "PAYCEK_PROFILE_CODE",
+    "PUBLIC_BASE_URL",
+  ];
+  const missing = required.filter((k) => !env[k]);
+  const ok = missing.length === 0;
+
+  return new Response(
+    `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paycek × SellAuth</title><style>
+      body{font-family:system-ui,-apple-system,sans-serif;background:#0f1220;color:#e8eaf2;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
+      .card{max-width:420px;padding:32px;background:#171b2e;border:1px solid #2a3050;border-radius:12px;text-align:center}
+      h1{font-size:18px;margin:0 0 8px}p{color:#9aa3c0;font-size:14px;margin:4px 0}
+      .ok{color:#4ade80;font-weight:600}.bad{color:#f87171;font-weight:600}
+    </style></head><body><div class="card">
+      <h1>Paycek × SellAuth bridge</h1>
+      <p class="${ok ? "ok" : "bad"}">${ok ? "running" : "running (config incomplete)"}</p>
+      <p>v${VERSION}</p>
+      ${ok ? "" : `<p class="bad">missing: ${missing.join(", ")}</p>`}
+    </div></body></html>`,
+    {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    }
+  );
+}
 
 function clients(env, shopId) {
   return {
