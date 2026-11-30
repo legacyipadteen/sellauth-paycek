@@ -31,7 +31,7 @@ npm test && npx wrangler deploy
 ## 2. Add the payment method in SellAuth
 Dashboard > Payment Methods > add **Redirect to URL** (needs a plan with custom payment methods), Redirect URL:
 ```
-https://<your-worker>.workers.dev/start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+https://<your-worker>.workers.dev/start?invoice={id}&ref={unique_id}
 ```
 
 ## 3. Currency: invoices are charged in EUR

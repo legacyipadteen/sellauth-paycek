@@ -4,7 +4,7 @@ import { sha3_512 } from "@noble/hashes/sha3";
  * PayCek  <->  SellAuth bridge for Cloudflare Workers
  *
  *   1. SellAuth "Redirect to URL" custom payment method sends the buyer to
- *        GET /start?invoice={id}&ref={unique_id}&amount={price}&currency={currency}&email={email}
+ *        GET /start?invoice={id}&ref={unique_id}
  *      The amount/currency in that URL are buyer-editable and are NOT trusted:
  *      the Worker reads the invoice from the SellAuth API by id.
  *      PayCek profiles charge in EUR only, so an invoice in another currency
@@ -256,7 +256,7 @@ async function handleStart(env, request) {
     back_url: back,
     language: "en",
   };
-  const email = INVOICE.email(invoice) ?? q.get("email");
+  const email = INVOICE.email(invoice);
   if (email) body.email = email;
   if (env.PAYCEK_LOCATION_ID) body.location_id = env.PAYCEK_LOCATION_ID;
 
