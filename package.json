@@ -11,7 +11,7 @@
     "test": "node test/mac.test.mjs && node test/router.test.mjs"
   },
   "dependencies": {
-    "js-sha3": "^0.9.3"
+    "@noble/hashes": "^2.4.0"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

@@ -1,6 +1,4 @@
-import jsSha3 from "js-sha3";
-
-const { sha3_512 } = jsSha3;
+import { sha3_512 } from "@noble/hashes/sha3.js";
 
 /**
  * Paycek API client.
@@ -35,7 +33,9 @@ export function macDigest(apiKey, apiSecret, nonce, method, endpoint, contentTyp
   }
   buf.set(body, o);
   buf[o + body.length] = 0;
-  return sha3_512(buf);
+  // @noble/hashes returns bytes; the SDKs compare hex digests
+  const digest = sha3_512(buf);
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export function timingSafeHexEqual(a, b) {
